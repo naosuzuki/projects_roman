@@ -35,14 +35,22 @@
 # retried with backoff. Extra arguments are passed to
 # download_roman_skycells.py (e.g. --dry-run, --where optical_element=F158).
 #
-# Overrides: OUTDIR, PYTHON, PROGRAMS, e.g.
+# Overrides: OUTDIR, PYTHON, PROGRAMS, WORKERS, e.g.
 #   PROGRAMS=1095 PYTHON=/opt/conda/bin/python ./download_cosmos_astro4.sh
+#
+# Speed: WORKERS (default 4) = files downloaded in parallel per program.
+# MAST throughput is per connection (~15 MB/s), so 4-8 workers is usually
+# several times faster. Programs can also still run as separate parallel
+# jobs, e.g.
+#   PROGRAMS=1049 WORKERS=4 nohup ./download_cosmos_astro4.sh > $OUTDIR/dl_1049.log 2>&1 &
+#   PROGRAMS=1095 WORKERS=4 nohup ./download_cosmos_astro4.sh > $OUTDIR/dl_1095.log 2>&1 &
 # ---------------------------------------------------------------------------
 set -u
 
 OUTDIR=${OUTDIR:-/home/suzuki/data/Roman/cosmos}
 PYTHON=${PYTHON:-python3}
 PROGRAMS=${PROGRAMS:-"1049 1095"}
+WORKERS=${WORKERS:-4}
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/download_roman_skycells.py"
@@ -58,11 +66,11 @@ if ! "$PYTHON" -c "import astroquery.mast" 2>/dev/null; then
     exit 1
 fi
 
-echo "[$(date '+%F %T')] OUTDIR=$OUTDIR PYTHON=$PYTHON PROGRAMS=$PROGRAMS args: $*"
+echo "[$(date '+%F %T')] OUTDIR=$OUTDIR PYTHON=$PYTHON PROGRAMS=$PROGRAMS WORKERS=$WORKERS args: $*"
 
 for p in $PROGRAMS; do
     echo "[$(date '+%F %T')] === program $p ==="
-    "$PYTHON" "$SCRIPT" --program "$p" --outdir "$OUTDIR" --date-dirs "$@"
+    "$PYTHON" "$SCRIPT" --program "$p" --outdir "$OUTDIR" --date-dirs --workers "$WORKERS" "$@"
     rc=$?
     if [ $rc -ne 0 ]; then
         echo "[$(date '+%F %T')] ERROR: program $p failed (exit $rc)." >&2

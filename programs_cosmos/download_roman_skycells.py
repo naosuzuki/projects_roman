@@ -39,8 +39,10 @@ import argparse
 import csv
 import os
 import sys
+import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -109,6 +111,18 @@ def make_client(mission_arg):
             last_err = err
             log(f"mission '{mission}' not usable: {err}")
     sys.exit(f"Could not connect to a Roman mission on MAST: {last_err}")
+
+
+def make_worker_client_factory(client):
+    """Returns a function making a fresh client for the same mission/token,
+    for use by one download thread (requests sessions aren't thread-safe)."""
+    token = os.environ.get("MAST_API_TOKEN")
+    kw = {"mast_token": token} if token else {}
+    mission = client.mission
+
+    def factory():
+        return MastMissions(mission=mission, **kw)
+    return factory
 
 
 def all_columns(client):
@@ -278,63 +292,103 @@ def is_complete(path, size):
     return path.stat().st_size == size
 
 
+def _download_one(client, uri, dest, size, retries, tag):
+    """Download one file to <dest>.part, check its size, then move it onto dest.
+    Returns (status, msg, url)."""
+    part = dest.with_name(dest.name + ".part")
+    status, msg, url = "ERROR", "not attempted", ""
+    for attempt in range(1, retries + 1):
+        if part.exists():
+            part.unlink()
+        try:
+            try:
+                status, msg, url = client.download_file(
+                    uri, local_path=part, cache=False, verbose=False,
+                    mission=client.mission)
+            except TypeError:  # older astroquery: no mission keyword
+                status, msg, url = client.download_file(
+                    uri, local_path=part, cache=False, verbose=False)
+        except Exception as err:  # noqa: BLE001  dropped connection, timeout...
+            status, msg, url = "ERROR", f"{type(err).__name__}: {err}", ""
+        if status == "COMPLETE" and is_complete(part, size):
+            os.replace(part, dest)
+            return status, msg, url
+        if status == "COMPLETE":
+            status, msg = "ERROR", (f"size mismatch: got "
+                                    f"{part.stat().st_size if part.exists() else 0}, "
+                                    f"expected {size}")
+        if part.exists():
+            part.unlink()  # remove the partial file
+        if msg and "401" in str(msg):
+            break  # not authorised: retrying will not help
+        if attempt < retries:
+            wait = min(300, 10 * 2 ** (attempt - 1))
+            log(f"{tag}: attempt {attempt} failed ({msg}); retrying in {wait}s")
+            time.sleep(wait)
+    return status, msg, url
+
+
 def download_all(client, products, outdir, flat, retries, overwrite,
-                 date_map=None):
-    manifest_rows = []
+                 date_map=None, workers=1, client_factory=None):
+    """Download every product; with workers > 1, files are fetched
+    concurrently, each thread using its own MastMissions client."""
     n = len(products)
-    n_done = n_skip = n_err = 0
-    for i, row in enumerate(products, 1):
+    lock = threading.Lock()
+    counts = {"done": 0, "skip": 0, "err": 0, "k": 0}
+    local = threading.local()
+    started = {"n": 0}
+
+    def get_client():
+        if workers <= 1 or client_factory is None:
+            return client
+        c = getattr(local, "client", None)
+        if c is None:
+            c = local.client = client_factory()
+        return c
+
+    def work(i, row):
         uri = str(row["uri"]) if "uri" in row.colnames else str(row["filename"])
         size = product_size(row)
         dest = local_path_for(row, outdir, flat, date_map)
-        tag = f"[{i}/{n}] {dest.name}"
 
         if not overwrite and is_complete(dest, size):
-            log(f"{tag}: already complete, skipped")
-            n_skip += 1
-            manifest_rows.append([str(dest), "SKIPPED", "", ""])
-            continue
+            with lock:
+                counts["skip"] += 1
+                counts["k"] += 1
+                log(f"[{counts['k']}/{n}] {dest.name}: already complete, skipped")
+            return [str(dest), "SKIPPED", "", ""]
+
+        if workers > 1 and getattr(local, "first", True):
+            local.first = False
+            with lock:
+                idx = started["n"]
+                started["n"] += 1
+            time.sleep(0.5 * idx)  # stagger the first request of each thread
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             dest.unlink()  # partial or wrong-size file from an earlier run
-
-        status, msg, url = "ERROR", "not attempted", ""
-        for attempt in range(1, retries + 1):
-            try:
-                try:
-                    status, msg, url = client.download_file(
-                        uri, local_path=dest, cache=False, verbose=False,
-                        mission=client.mission)
-                except TypeError:  # older astroquery: no mission keyword
-                    status, msg, url = client.download_file(
-                        uri, local_path=dest, cache=False, verbose=False)
-            except Exception as err:  # noqa: BLE001  dropped connection, timeout...
-                status, msg, url = "ERROR", f"{type(err).__name__}: {err}", ""
-                if dest.exists():
-                    dest.unlink()  # remove the partial file
-            if status == "COMPLETE" and is_complete(dest, size):
-                break
+        status, msg, url = _download_one(get_client(), uri, dest, size,
+                                         retries, dest.name)
+        with lock:
+            counts["k"] += 1
+            tag = f"[{counts['k']}/{n}] {dest.name}"
             if status == "COMPLETE":
-                status, msg = "ERROR", (f"size mismatch: got "
-                                        f"{dest.stat().st_size if dest.exists() else 0}, "
-                                        f"expected {size}")
-            if msg and "401" in str(msg):
-                break  # not authorised: retrying will not help
-            if attempt < retries:
-                wait = min(300, 10 * 2 ** (attempt - 1))
-                log(f"{tag}: attempt {attempt} failed ({msg}); retrying in {wait}s")
-                time.sleep(wait)
+                counts["done"] += 1
+                log(f"{tag}: downloaded ({human(dest.stat().st_size)})")
+            else:
+                counts["err"] += 1
+                log(f"{tag}: FAILED ({msg})")
+        return [str(dest), status, msg or "", url or ""]
 
-        if status == "COMPLETE":
-            n_done += 1
-            log(f"{tag}: downloaded ({human(dest.stat().st_size)})")
-        else:
-            n_err += 1
-            log(f"{tag}: FAILED ({msg})")
-        manifest_rows.append([str(dest), status, msg or "", url or ""])
-
-    return manifest_rows, n_done, n_skip, n_err
+    rows = list(enumerate(products, 1))
+    if workers <= 1:
+        manifest_rows = [work(i, r) for i, r in rows]
+    else:
+        log(f"Downloading with {workers} parallel workers")
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            manifest_rows = list(ex.map(lambda a: work(*a), rows))
+    return manifest_rows, counts["done"], counts["skip"], counts["err"]
 
 
 def main():
@@ -368,6 +422,8 @@ def main():
                          "dataset's visit_start_time (UTC)")
     ap.add_argument("--overwrite", action="store_true",
                     help="re-download files that are already complete")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="parallel file downloads (1 = one at a time)")
     ap.add_argument("--retries", type=int, default=6,
                     help="attempts per file, with exponential backoff")
     ap.add_argument("--page-size", type=int, default=5000)
@@ -477,7 +533,8 @@ def main():
 
     rows, n_done, n_skip, n_err = download_all(
         client, products, outdir, args.flat, args.retries, args.overwrite,
-        date_map)
+        date_map, workers=max(1, args.workers),
+        client_factory=make_worker_client_factory(client))
 
     mpath = outdir / f"manifest_{args.program}_{args.category}_{stamp}.csv"
     with open(mpath, "w", newline="") as f:
