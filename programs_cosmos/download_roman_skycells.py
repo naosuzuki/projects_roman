@@ -10,6 +10,7 @@ Uses astroquery.mast.MastMissions (Roman mission search API).
 
 Examples
 --------
+  # Default: *_coadd.asdf, *_segm.asdf and *_cat.parquet (no png / asn.json).
   # list what would be downloaded, no files written
   python download_roman_skycells.py --dry-run
 
@@ -17,7 +18,9 @@ Examples
   python download_roman_skycells.py
 
   # only .asdf files, into another directory
-  python download_roman_skycells.py --extension asdf --outdir /tmp/roman
+  python download_roman_skycells.py --extension asdf --suffix coadd --outdir /tmp/roman
+  # every product type (asn.json, png, segm, cat.parquet too)
+  python download_roman_skycells.py --extension all --suffix all
 
   # show the searchable columns for the mission
   python download_roman_skycells.py --list-columns
@@ -109,8 +112,51 @@ def make_client(mission_arg):
 
 
 def all_columns(client):
-    """All column names of the mission, as a fresh list (astroquery appends to it)."""
-    return [str(c) for c in client.get_column_list()["name"]]
+    """All column names except the dataset id, which astroquery adds itself."""
+    return [str(c) for c in client.get_column_list()["name"] if str(c) != DATASET_KEY]
+
+
+def mast_error_text(err):
+    """The body MAST sent back with an HTTP error, which says what it rejected."""
+    resp = getattr(err, "response", None)
+    if resp is None:
+        return str(err)
+    try:
+        return f"{err} -> {resp.text[:1500]}"
+    except Exception:  # noqa: BLE001
+        return str(err)
+
+
+def query_page(client, criteria, limit, offset):
+    """
+    One search request. If MAST rejects it (e.g. HTTP 422), print what it said
+    and try simpler variants: default columns, then numeric program id.
+    """
+    attempts = [
+        ("all columns", lambda: all_columns(client), criteria),
+        ("default columns", lambda: None, criteria),
+    ]
+    prog = criteria.get("program")
+    if isinstance(prog, str) and prog.isdigit():
+        crit_int = dict(criteria, program=int(prog))
+        attempts += [("all columns, integer program", lambda: all_columns(client), crit_int),
+                     ("default columns, integer program", lambda: None, crit_int)]
+    errors = []
+    for label, cols, crit in attempts:
+        try:
+            tab = client.query_criteria(limit=limit, offset=offset,
+                                        select_cols=cols(), **crit)
+            if errors:
+                log(f"  search succeeded with: {label}")
+            return tab, label
+        except Exception as err:  # noqa: BLE001
+            msg = mast_error_text(err)
+            errors.append(msg)
+            log(f"  MAST rejected search ({label}): {msg}")
+    if "program" in criteria and "dataset_category" in criteria:
+        log("Checking which dataset_category values the program has...")
+        show_category_hint(client, criteria["program"])
+    sys.exit("All search variants were rejected by MAST; see messages above.")
 
 
 def query_datasets(client, program, category, page_size, extra):
@@ -120,9 +166,7 @@ def query_datasets(client, program, category, page_size, extra):
     log(f"Querying datasets with {criteria}")
     pages, offset = [], 0
     while True:
-        # pass an explicit list: older astroquery cannot take select_cols="*"
-        tab = client.query_criteria(limit=page_size, offset=offset,
-                                    select_cols=all_columns(client), **criteria)
+        tab, _ = query_page(client, criteria, page_size, offset)
         if tab is None or len(tab) == 0:
             break
         pages.append(tab)
@@ -141,7 +185,8 @@ def show_category_hint(client, program):
         tab = client.query_criteria(program=program, limit=5000,
                                     select_cols=["dataset_category"])
     except Exception as err:  # noqa: BLE001
-        log(f"(could not query program {program} without category: {err})")
+        log(f"(could not query program {program} without category: "
+            f"{mast_error_text(err)})")
         return
     if tab is None or len(tab) == 0:
         log(f"Program {program} returned no datasets at all. It may be "
@@ -193,15 +238,35 @@ def product_size(row):
     return None
 
 
-def local_path_for(row, outdir, flat):
+def dataset_of(row):
+    for col in ("dataset", "fileset", DATASET_KEY):
+        if col in row.colnames and row[col]:
+            return str(row[col])
+    return None
+
+
+def date_of(row):
+    """UTC date (YYYY-MM-DD) of a dataset's visit/exposure start, or None."""
+    for col in ("visit_start_time", "exposure_start_time"):
+        if col in row.colnames:
+            v = str(row[col]).strip()
+            if len(v) >= 10 and v[4] == "-" and v[7] == "-":
+                return v[:10]
+    return None
+
+
+def build_date_map(datasets):
+    """fileSetName -> YYYY-MM-DD (or 'unknown-date')."""
+    return {str(r[DATASET_KEY]): (date_of(r) or "unknown-date") for r in datasets}
+
+
+def local_path_for(row, outdir, flat, date_map=None):
     name = Path(str(row["filename"])).name
     if flat:
         return outdir / name
-    ds = None
-    for col in ("dataset", "fileset", DATASET_KEY):
-        if col in row.colnames and row[col]:
-            ds = str(row[col])
-            break
+    ds = dataset_of(row)
+    if date_map is not None:
+        outdir = outdir / date_map.get(ds, "unknown-date")
     return outdir / ds / name if ds else outdir / name
 
 
@@ -213,14 +278,15 @@ def is_complete(path, size):
     return path.stat().st_size == size
 
 
-def download_all(client, products, outdir, flat, retries, overwrite):
+def download_all(client, products, outdir, flat, retries, overwrite,
+                 date_map=None):
     manifest_rows = []
     n = len(products)
     n_done = n_skip = n_err = 0
     for i, row in enumerate(products, 1):
         uri = str(row["uri"]) if "uri" in row.colnames else str(row["filename"])
         size = product_size(row)
-        dest = local_path_for(row, outdir, flat)
+        dest = local_path_for(row, outdir, flat, date_map)
         tag = f"[{i}/{n}] {dest.name}"
 
         if not overwrite and is_complete(dest, size):
@@ -236,12 +302,17 @@ def download_all(client, products, outdir, flat, retries, overwrite):
         status, msg, url = "ERROR", "not attempted", ""
         for attempt in range(1, retries + 1):
             try:
-                status, msg, url = client.download_file(
-                    uri, local_path=dest, cache=False, verbose=False,
-                    mission=client.mission)
-            except TypeError:  # older astroquery: no mission keyword
-                status, msg, url = client.download_file(
-                    uri, local_path=dest, cache=False, verbose=False)
+                try:
+                    status, msg, url = client.download_file(
+                        uri, local_path=dest, cache=False, verbose=False,
+                        mission=client.mission)
+                except TypeError:  # older astroquery: no mission keyword
+                    status, msg, url = client.download_file(
+                        uri, local_path=dest, cache=False, verbose=False)
+            except Exception as err:  # noqa: BLE001  dropped connection, timeout...
+                status, msg, url = "ERROR", f"{type(err).__name__}: {err}", ""
+                if dest.exists():
+                    dest.unlink()  # remove the partial file
             if status == "COMPLETE" and is_complete(dest, size):
                 break
             if status == "COMPLETE":
@@ -250,8 +321,10 @@ def download_all(client, products, outdir, flat, retries, overwrite):
                                         f"expected {size}")
             if msg and "401" in str(msg):
                 break  # not authorised: retrying will not help
-            log(f"{tag}: attempt {attempt} failed ({msg}); retrying")
-            time.sleep(min(60, 5 * attempt))
+            if attempt < retries:
+                wait = min(300, 10 * 2 ** (attempt - 1))
+                log(f"{tag}: attempt {attempt} failed ({msg}); retrying in {wait}s")
+                time.sleep(wait)
 
         if status == "COMPLETE":
             n_done += 1
@@ -277,8 +350,11 @@ def main():
                     help="MAST mission name (default: try roman_wfi, then roman)")
     ap.add_argument("--dry-run", action="store_true",
                     help="list datasets and files, download nothing")
-    ap.add_argument("--extension", nargs="+", default=None,
-                    help="only download these file extensions, e.g. asdf json")
+    ap.add_argument("--extension", nargs="+", default=["asdf", "parquet"],
+                    help="only download these file extensions; 'all' for every file")
+    ap.add_argument("--suffix", nargs="+", default=["all"],
+                    help="only these product suffixes (matches *_<suffix>.*); "
+                         "'all' for every product type")
     ap.add_argument("--where", nargs="+", metavar="COL=VAL",
                     help="extra dataset search criteria, e.g. optical_element=F158")
     ap.add_argument("--product-filter", nargs="+", metavar="COL=VAL",
@@ -287,9 +363,13 @@ def main():
                     help="download at most this many files (for testing)")
     ap.add_argument("--flat", action="store_true",
                     help="put all files directly in outdir (no per-dataset folders)")
+    ap.add_argument("--date-dirs", action="store_true",
+                    help="put files in outdir/<YYYY-MM-DD>/<dataset>/ by the "
+                         "dataset's visit_start_time (UTC)")
     ap.add_argument("--overwrite", action="store_true",
                     help="re-download files that are already complete")
-    ap.add_argument("--retries", type=int, default=3)
+    ap.add_argument("--retries", type=int, default=6,
+                    help="attempts per file, with exponential backoff")
     ap.add_argument("--page-size", type=int, default=5000)
     ap.add_argument("--batch-size", type=int, default=500,
                     help="datasets per product-list request")
@@ -330,8 +410,31 @@ def main():
     products = get_products(client, datasets, args.batch_size)
     if products is None or len(products) == 0:
         sys.exit("No products returned for these datasets.")
-    products = client.filter_products(products, extension=args.extension,
-                                      **parse_kv(args.product_filter))
+    pf = parse_kv(args.product_filter)
+    if pf:
+        products = client.filter_products(products, **pf)
+    all_products = products
+    names = [str(n) for n in products["filename"]]
+    keep = np.ones(len(products), dtype=bool)
+    if args.extension and "all" not in args.extension:
+        exts = tuple("." + e.lower().lstrip(".") for e in args.extension)
+        keep &= np.array([n.lower().endswith(exts) for n in names])
+    if args.suffix and "all" not in args.suffix:
+        keep &= np.array([any(f"_{sfx}." in n for sfx in args.suffix) for n in names])
+    products = products[keep]
+    if len(products) == 0:
+        log(f"No files match --extension {' '.join(args.extension)}"
+            + (f" --suffix {' '.join(args.suffix)}" if args.suffix else "") + ".")
+        kinds = {}
+        for n in names:
+            stem, _, ext = Path(n).name.partition(".")
+            kind = f"*_{stem.rsplit('_', 1)[-1]}.{ext}"
+            kinds[kind] = kinds.get(kind, 0) + 1
+        log(f"The {len(all_products)} files available are:")
+        for k, v in sorted(kinds.items()):
+            log(f"    {k}: {v}")
+        log("Choose with e.g. --extension asdf --suffix coadd, or --extension all")
+        sys.exit(1)
     # drop duplicate filenames
     _, first = np.unique(np.asarray(products["filename"]).astype(str),
                          return_index=True)
@@ -339,8 +442,10 @@ def main():
     if args.max_files:
         products = products[:args.max_files]
 
+    date_map = build_date_map(datasets) if args.date_dirs else None
     total = sum(product_size(r) or 0 for r in products)
-    n_have = sum(is_complete(local_path_for(r, outdir, args.flat), product_size(r))
+    n_have = sum(is_complete(local_path_for(r, outdir, args.flat, date_map),
+                             product_size(r))
                  for r in products)
     log(f"{len(products)} files, {human(total)} total; "
         f"{n_have} already complete in {outdir}")
@@ -352,6 +457,15 @@ def main():
         if "skycell_name" in datasets.colnames:
             sk = np.unique(np.asarray(datasets["skycell_name"]).astype(str))
             log(f"{len(sk)} distinct skycells")
+        if date_map is not None:
+            by_date = {}
+            for r in products:
+                d = date_map.get(dataset_of(r), "unknown-date")
+                n, b = by_date.get(d, (0, 0))
+                by_date[d] = (n + 1, b + (product_size(r) or 0))
+            log("Files by date directory:")
+            for d in sorted(by_date):
+                log(f"    {d}: {by_date[d][0]} files, {human(by_date[d][1])}")
         log("Dry run: nothing downloaded.")
         return
 
@@ -362,7 +476,8 @@ def main():
                    overwrite=True)
 
     rows, n_done, n_skip, n_err = download_all(
-        client, products, outdir, args.flat, args.retries, args.overwrite)
+        client, products, outdir, args.flat, args.retries, args.overwrite,
+        date_map)
 
     mpath = outdir / f"manifest_{args.program}_{args.category}_{stamp}.csv"
     with open(mpath, "w", newline="") as f:
