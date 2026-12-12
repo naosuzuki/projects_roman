@@ -494,7 +494,7 @@ def main():
     # drop duplicate filenames
     _, first = np.unique(np.asarray(products["filename"]).astype(str),
                          return_index=True)
-    products = products[np.sort(first)]
+    products = products[first]  # sorted by filename: stable order across runs
     if args.max_files:
         products = products[:args.max_files]
 
